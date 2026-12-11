@@ -164,6 +164,23 @@ impl Voice {
         *self.last_failure.lock().unwrap() = Some(failure);
     }
 
+    /// Стоп-фраза в расшифровке разговора: гасим ответ сразу и закрываем диалог,
+    /// не давая модели на неё ответить («Хорошо, молчу» и подобное).
+    fn stop_by_transcript(&self, text: &str, tail: &mut String) -> bool {
+        if !crate::fastcmd::stream_stop_push(tail, text) {
+            return false;
+        }
+        log::info!(
+            "{}: стоп-фраза в разговоре («{}») — закрываю без ответа",
+            self.id,
+            text.chars().take(80).collect::<String>()
+        );
+        self.dialog.mute();
+        self.dialog.annotate("стоп", "");
+        self.dialog.request_stop();
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
@@ -667,6 +684,7 @@ impl Voice {
         let mut gemini_turn_grounded = false;
         let mut gemini_turn_interrupted = false;
         let mut gemini_nudged_turn = 0i64;
+        let mut stop_tail = String::new();
         let mut diag = SessionDiag::new(
             &self.id,
             initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
@@ -861,10 +879,19 @@ impl Voice {
                     ) {
                         diag.transcripts += 1;
                         if kind.ends_with("completed") {
-                            self.dialog.on_user_final(event["transcript"].as_str().unwrap_or(""));
+                            let text = event["transcript"].as_str().unwrap_or("");
+                            self.dialog.on_user_final(text);
                             self.dialog.unmute();
+                            stop_tail.clear();
+                            if self.stop_by_transcript(text, &mut stop_tail) {
+                                return Ok(());
+                            }
                         } else {
-                            self.dialog.on_user(event["delta"].as_str().unwrap_or(""));
+                            let text = event["delta"].as_str().unwrap_or("");
+                            self.dialog.on_user(text);
+                            if self.stop_by_transcript(text, &mut stop_tail) {
+                                return Ok(());
+                            }
                         }
                     }
                     if ["session.output_transcript.delta", "response.audio_transcript.delta", "response.output_audio_transcript.delta"].contains(&kind) {
@@ -878,6 +905,9 @@ impl Voice {
                     if let Some(content) = event.get("serverContent") {
                         if let Some(text) = content.pointer("/inputTranscription/text").and_then(Value::as_str) {
                             self.dialog.on_user(text);
+                            if self.stop_by_transcript(text, &mut stop_tail) {
+                                return Ok(());
+                            }
                         }
                         if let Some(text) = content.pointer("/outputTranscription/text").and_then(Value::as_str) {
                             self.dialog.on_bot(text);
@@ -905,6 +935,7 @@ impl Voice {
                             }
                         }
                         if content["turnComplete"].as_bool() == Some(true) {
+                            stop_tail.clear();
                             let has_wire_tool_calls = event
                                 .pointer("/toolCall/functionCalls")
                                 .and_then(Value::as_array)

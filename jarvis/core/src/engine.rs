@@ -3326,6 +3326,12 @@ impl Engine {
                 events.ended("stop");
                 return None;
             }
+            // Стоп-фраза в расшифровке живого разговора: гасим ответ, не дожидаясь конца хода.
+            if x.dialog().stop_requested() {
+                self.stop_voice("стоп-фраза в разговоре");
+                events.ended("stop");
+                return None;
+            }
             match received {
                 Err(RecvTimeoutError::Disconnected) => {
                     self.player.stop(true);
